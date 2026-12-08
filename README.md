@@ -13,16 +13,16 @@ npx --yes skills@1.10.0 add leongaooo/agent-skills --skill frontend-scenario-fix
 
 ## 技能
 
-仓库包含 14 项独立技能。链接名称可直接用于 Skills CLI 的 `--skill` 参数。
+链接名称可直接用于 Skills CLI 的 `--skill` 参数。
 
 | 用途 | 技能 |
 | --- | --- |
-| 界面修复与设计 | [frontend-scenario-fixer](skills/frontend-scenario-fixer/SKILL.md)、[admin-management-ui](skills/admin-management-ui/SKILL.md)、[digital-screen-ui](skills/digital-screen-ui/SKILL.md)、[landing-page-ui](skills/landing-page-ui/SKILL.md)、[mobile-app-ui](skills/mobile-app-ui/SKILL.md)、[touch-app-ui](skills/touch-app-ui/SKILL.md) |
-| 文档与发布 | [generate-doc-json](skills/generate-doc-json/SKILL.md)、[release-note-generator](skills/release-note-generator/SKILL.md)、[release-preparer](skills/release-preparer/SKILL.md) |
+| 界面修复与设计 | [design-director](skills/design-director/SKILL.md)、[frontend-scenario-fixer](skills/frontend-scenario-fixer/SKILL.md)、[admin-management-ui](skills/admin-management-ui/SKILL.md)、[digital-screen-ui](skills/digital-screen-ui/SKILL.md)、[landing-page-ui](skills/landing-page-ui/SKILL.md)、[mobile-app-ui](skills/mobile-app-ui/SKILL.md)、[touch-app-ui](skills/touch-app-ui/SKILL.md) |
+| 文档、统计与发布 | [generate-doc-json](skills/generate-doc-json/SKILL.md)、[export-git-history](skills/export-git-history/SKILL.md)、[release-note-generator](skills/release-note-generator/SKILL.md)、[release-preparer](skills/release-preparer/SKILL.md) |
 | 上下文与经验 | [jiang-ming-bai](skills/jiang-ming-bai/SKILL.md)、[new-codex-conversition](skills/new-codex-conversition/SKILL.md)、[personal-intent](skills/personal-intent/SKILL.md)、[experience-summarizer](skills/experience-summarizer/SKILL.md) |
 | 插画 | [svg-illustration](skills/svg-illustration/SKILL.md) |
 
-`generateDocJson` 的公开安装名为 `generate-doc-json`。`new-codex-conversition` 依赖 Codex 桌面端创建会话的工具。
+`generateDocJson` 和 `exportGitHistory` 的公开安装名分别为 `generate-doc-json` 和 `export-git-history`。`new-codex-conversition` 依赖 Codex 桌面端创建会话的工具。
 
 ## 验证与下载
 

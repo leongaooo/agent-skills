@@ -20,7 +20,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install validation dependency
-        run: python -m pip install PyYAML==6.0.4
+        run: python -m pip install PyYAML==6.0.4 -r skills/export-git-history/requirements.txt
       - name: Validate files, links, examples, and archives
         run: |
           python -X utf8 scripts/verify-public.py --output "$RUNNER_TEMP/skill-zips"
@@ -46,3 +46,4 @@ jobs:
         run: |
           python -X utf8 -m unittest discover -s skills/personal-intent/evals
           python -X utf8 -m unittest discover -s skills/release-preparer/tests
+          python -X utf8 -m unittest discover -s skills/export-git-history/tests

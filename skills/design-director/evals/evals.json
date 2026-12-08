@@ -1,0 +1,29 @@
+{
+  "skill_name": "design-director",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "我们准备做一套运维界面，一边是监控室墙上循环播放的告警列表，另一边是坐席筛选、批量确认和追回告警。请帮我选各自的设计技能。",
+      "expected_output": "展示墙选择 digital-screen-ui，坐席工具选择 admin-management-ui，并按观看与处理任务说明各自的验收重点。",
+      "files": []
+    },
+    {
+      "id": 2,
+      "prompt": "现在只有 design-director，现场要在固定在产线旁的 12 英寸触屏上戴手套确认作业。按这个条件给我设计方向。",
+      "expected_output": "识别触摸终端，从路由表给出实际输入条件、触达和错误恢复检查，缺少配套技能时仍继续。",
+      "files": []
+    },
+    {
+      "id": 3,
+      "prompt": "已上线的审批列表每次局部刷新都白屏一下，还会清空选中行，帮我修。",
+      "expected_output": "使用 frontend-scenario-fixer，检查刷新请求和表格状态，后台规则用于约束修复。",
+      "files": []
+    },
+    {
+      "id": 4,
+      "prompt": "把当前按钮的文字改成保存草稿。",
+      "expected_output": "直接修改目标文案，不进行设计选型。",
+      "files": []
+    }
+  ]
+}

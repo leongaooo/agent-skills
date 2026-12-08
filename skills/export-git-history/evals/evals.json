@@ -1,0 +1,23 @@
+{
+  "skill_name": "export-git-history",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "按 origin 的完整历史生成工作量 Excel，每人一张表。跨分支 SHA 去重，合并提交列出来但不计行数。",
+      "expected_output": "运行导出 CLI，返回 Excel 和对应哈希核验，说明数据来自本地跟踪引用还是新拉取的远端。",
+      "files": []
+    },
+    {
+      "id": 2,
+      "prompt": "两个 Git 作者邮箱属于同一个人，只合并工作量报表里的人员分组。",
+      "expected_output": "使用报表别名，原始作者和邮箱仍可在明细查询。",
+      "files": []
+    },
+    {
+      "id": 3,
+      "prompt": "看一下这个仓库最近一笔提交的标题。",
+      "expected_output": "直接从 Git 读取标题，跳过统计导出。",
+      "files": []
+    }
+  ]
+}
