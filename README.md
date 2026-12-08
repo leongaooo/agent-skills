@@ -4,17 +4,16 @@
 
 ## 安装
 
-`powershell
+```powershell
 npx --yes skills@1.10.0 add leongaooo/agent-skills --list
 npx --yes skills@1.10.0 add leongaooo/agent-skills --skill frontend-scenario-fixer --agent codex opencode -y
-`
+```
 
-将安装生成的 skills-lock.json 提交到项目后，可以在新检出中运行 
-px --yes skills@1.10.0 install --frozen-lockfile 恢复。
+将安装生成的 `skills-lock.json` 提交到项目后，可以在新检出中运行 `npx --yes skills@1.10.0 install --frozen-lockfile` 恢复。
 
 ## 技能
 
-仓库当前包含 14 项独立技能，目录名就是 Skills CLI 的安装名。generateDocJson 的公开安装名为 generate-doc-json。
+仓库当前包含 14 项独立技能，目录名就是 Skills CLI 的安装名。`generateDocJson` 的公开安装名为 `generate-doc-json`。
 
 ## 验证
 
