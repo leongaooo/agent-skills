@@ -1,0 +1,31 @@
+{
+  "task_reference": "synthetic-task",
+  "turn_reference": "synthetic-task-turn-2",
+  "lookup": {
+    "performed": true,
+    "matched_rule_ids": []
+  },
+  "feedback": [
+    {
+      "feedback_id": "turn-2-f1",
+      "events": [
+        {
+          "event_id": "e-example",
+          "source_reference": "synthetic-task-turn-2-user-message",
+          "kind": "project-decision",
+          "scope": "project",
+          "project_id": "example-product",
+          "status": "active",
+          "applied": true
+        }
+      ],
+      "unpersisted_reason": null
+    }
+  ],
+  "revision": 1,
+  "review_ok": true,
+  "unresolved": [],
+  "adopted_rule_ids": [],
+  "decision_effects": [],
+  "outcome_event_ids": []
+}

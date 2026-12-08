@@ -1,0 +1,18 @@
+{
+  "kind": "preference",
+  "operation": "upsert",
+  "scope": "project",
+  "project_id": "example-product",
+  "statement": "示例：审批进度需要在列表中直接辨认",
+  "reason": "示例：用户明确要求快速识别待处理事项；真实原因未表达时注明未知",
+  "conditions": ["当前审批列表的日常处理场景"],
+  "exclusions": ["不自动推广到其他项目"],
+  "source": {
+    "type": "explicit_user",
+    "reference": "示例会话/任务标识",
+    "quote": "示例原话：这个列表上要直接看见审批到哪一步了。"
+  },
+  "status": "active",
+  "supersedes": null,
+  "target": null
+}

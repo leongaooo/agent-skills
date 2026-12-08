@@ -1,0 +1,30 @@
+{
+  "id": "example-module",
+  "kind": "module",
+  "scope": "project",
+  "project_id": "example-product",
+  "status": "candidate",
+  "statement": "合成示例：复用日期显示模块",
+  "conditions": [
+    "当前日期接口与调用约定已核对"
+  ],
+  "exclusions": [
+    "接口、依赖或空值约定变化时停止采用并重新核验"
+  ],
+  "keywords": [
+    "日期",
+    "date_api"
+  ],
+  "source": {
+    "reference": "synthetic-example",
+    "quote": "合成示例，不代表真实经验"
+  },
+  "evidence": [],
+  "authoritative_ref": "synthetic-project/tools/date_api.py",
+  "details": {
+    "reuse_points": [
+      "统一分钟精度和空值显示"
+    ],
+    "interface": "minute(value: str | None) -> str；纯计算，不执行I/O"
+  }
+}

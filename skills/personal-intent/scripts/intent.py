@@ -1,0 +1,1199 @@
+"""个人意图资料 CLI：纯规划与检索，集中处理文件读写和互斥边界。
+
+只校验资料结构和声明的证据类型，不判断用户原话是否真实、范围是否合理。
+状态以单文件原子替换提交；索引可重建。公共导出使用固定白名单。
+"""
+
+from __future__ import annotations
+
+import argparse
+from contextlib import contextmanager
+from copy import deepcopy
+from datetime import datetime, timezone
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+import tempfile
+import uuid
+import zipfile
+
+SCHEMA_VERSION = 1
+KINDS = {
+    "preference",
+    "project-decision",
+    "goal-change",
+    "technical-defect",
+    "business-fact",
+    "application",
+}
+RULE_KINDS = {"preference", "project-decision", "goal-change"}
+STATUSES = {"active", "candidate", "superseded", "withdrawn"}
+FAILURE_STAGES = {
+    "entry",
+    "retrieval",
+    "understanding",
+    "scope",
+    "execution",
+    "verification",
+    "unknown",
+    "none",
+}
+PUBLIC_FILES = {
+    "SKILL.md",
+    "README.md",
+    "version.json",
+    "evals/evals.json",
+    "evals/test_intent.py",
+    "evals/test_capabilities.py",
+    "evals/simulation_lab.py",
+    "evals/independent_lab.py",
+    "evals/paired_lab.py",
+}
+PUBLIC_DIRS = {"references": ".md", "templates": ".json", "scripts": ".py"}
+
+
+def capability_tools():
+    """按技能自身路径加载资产工具，支持迁移目录及按文件加载的测试入口。"""
+    spec = importlib.util.spec_from_file_location(
+        "personal_intent_capabilities", Path(__file__).with_name("capabilities.py")
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def read_capabilities(root: Path, state: dict) -> dict:
+    # 与既有资料采用同一路径防护；旧安装没有资产文件时只读返回空库。
+    safe_path(root, root / "data/capabilities.json")
+    return capability_tools().load_catalog(root, state["projects"])
+
+
+def save_capability_input(
+    root: Path, payload: dict, expected_revision: int, usage: bool = False
+) -> dict:
+    """复用学习授权及全技能锁，独立资产 revision 不改个人判断历史。"""
+    with write_lock(root):
+        authorize(root)
+        state = load_state(root)
+        catalog = read_capabilities(root, state)
+        tools = capability_tools()
+        planner = tools.record_use_plan if usage else tools.upsert_plan
+        updated = planner(
+            catalog, payload, state["projects"], expected_revision, timestamp()
+        )
+        atomic_write(
+            safe_path(root, root / "data/capabilities.json"), json_bytes(updated)
+        )
+        return {"asset_revision": updated["revision"], "id": payload["id"]}
+
+
+def attach_capabilities(root: Path, state: dict, result: dict, query: str) -> dict:
+    """资产与判断共享摘要预算；完整条件不截断，超限与延后显式返回。"""
+    catalog = read_capabilities(root, state)
+    if not catalog["assets"]:
+        return result
+    used_chars = len(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
+    result["capabilities"] = capability_tools().select_assets(
+        catalog,
+        query,
+        result["project_id"],
+        limit=3,
+        budget=max(1, result["budget_chars"] - used_chars - 20),
+    )
+    result["budget_exceeded"] = (
+        len(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
+        > result["budget_chars"]
+    )
+    return result
+
+
+def timestamp() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def read_json(path: Path) -> dict:
+    value = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(value, dict):
+        raise ValueError(f"Expected JSON object: {path}")
+    return value
+
+
+def json_bytes(value: dict) -> bytes:
+    return (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+
+def require_text(value: object, name: str) -> None:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"Missing non-empty text: {name}")
+
+
+def require_id(value: object, name: str) -> None:
+    if not isinstance(value, str) or not re.fullmatch(
+        r"[a-z0-9][a-z0-9-]{0,95}", value
+    ):
+        raise ValueError(f"Invalid {name}; use lowercase letters, numbers and hyphens")
+
+
+def validate_event(event: dict) -> None:
+    """校验可记录事件；语义真实性与使用范围由调用方根据原始对话负责。"""
+    if event.get("kind") not in KINDS:
+        raise ValueError("Unknown event kind")
+    if event.get("operation", "upsert") not in {"upsert", "withdraw"}:
+        raise ValueError("Unknown operation")
+    if event.get("scope") not in {"global", "project"}:
+        raise ValueError("scope must be global or project")
+    if event["scope"] == "project":
+        require_id(event.get("project_id"), "project_id")
+    elif event.get("project_id") is not None:
+        raise ValueError("Global event cannot carry project_id")
+    if event["kind"] == "project-decision" and event["scope"] != "project":
+        raise ValueError("Project decision must stay project-scoped")
+    for name in ("statement", "reason"):
+        require_text(event.get(name), name)
+    for name in ("conditions", "exclusions"):
+        if not isinstance(event.get(name), list) or not event[name]:
+            raise ValueError(f"{name} must be a non-empty list")
+        for item in event[name]:
+            require_text(item, name)
+    source = event.get("source")
+    if not isinstance(source, dict) or source.get("type") not in {
+        "explicit_user",
+        "observed",
+        "inferred",
+    }:
+        raise ValueError("Unknown source type")
+    require_text(source.get("reference"), "source.reference")
+    require_text(source.get("quote"), "source.quote")
+    if event.get("status", "candidate") not in {"active", "candidate"}:
+        raise ValueError("Event status must be active or candidate")
+    if event.get("status") == "active" and source["type"] != "explicit_user":
+        raise ValueError("Observed or inferred evidence cannot become active")
+    for name in ("target", "supersedes"):
+        if event.get(name) is not None:
+            require_id(event[name], name)
+    if event.get("operation") == "withdraw":
+        require_id(event.get("target"), "target")
+        if source["type"] != "explicit_user":
+            raise ValueError("Withdrawal requires explicit user evidence")
+        if event.get("supersedes"):
+            raise ValueError("Withdrawal cannot also supersede a rule")
+    elif event.get("target"):
+        raise ValueError("target is only for withdrawal")
+    if "assessment" in event:
+        validate_assessment(event)
+    if event.get("supersedes") and event.get("status") != "active":
+        raise ValueError("A candidate cannot supersede an existing rule")
+    if (event.get("operation") == "withdraw" or event.get("supersedes")) and (
+        event["kind"] not in RULE_KINDS
+    ):
+        raise ValueError("Only decision events can retire a rule")
+
+
+def empty_state() -> dict:
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "revision": 0,
+        "projects": {},
+        "rules": [],
+        "applied_events": [],
+    }
+
+
+def validate_state(state: dict) -> None:
+    """拒绝未知版本和不一致引用，防止损坏数据被静默重置。"""
+    if state.get("schema_version") != SCHEMA_VERSION:
+        raise ValueError(
+            "Unsupported data schema; preserve data and migrate explicitly"
+        )
+    if type(state.get("revision")) is not int or state["revision"] < 0:
+        raise ValueError("Invalid state revision")
+    if not isinstance(state.get("projects"), dict):
+        raise ValueError("projects must be an object")
+    for project_id, project in state["projects"].items():
+        require_id(project_id, "project_id")
+        for name in ("name", "intent"):
+            require_text(project.get(name), f"project.{name}")
+        if not isinstance(project.get("workspaces"), list):
+            raise ValueError("project.workspaces must be a list")
+    if not isinstance(state.get("rules"), list):
+        raise ValueError("rules must be a list")
+    ids = []
+    for rule in state["rules"]:
+        require_id(rule.get("id"), "rule.id")
+        ids.append(rule["id"])
+        if rule.get("status") not in STATUSES:
+            raise ValueError("Invalid rule status")
+        event = {**rule, "status": "candidate"}
+        event["supersedes"] = None
+        validate_event(event)
+        if rule["kind"] not in RULE_KINDS:
+            raise ValueError("Non-decision event cannot become a rule")
+        if rule["status"] == "active" and rule["source"]["type"] != "explicit_user":
+            raise ValueError("Active rule lacks explicit user evidence")
+        if rule["scope"] == "project" and rule["project_id"] not in state["projects"]:
+            raise ValueError("Rule refers to unknown project")
+    if len(ids) != len(set(ids)):
+        raise ValueError("Duplicate rule ID")
+    for rule in state["rules"]:
+        if rule.get("superseded_by") and rule["superseded_by"] not in ids:
+            raise ValueError("Broken superseded_by reference")
+    applied = state.get("applied_events")
+    if not isinstance(applied, list) or len(applied) != len(set(applied)):
+        raise ValueError("Invalid applied_events")
+    for event_id in applied:
+        require_id(event_id, "applied event ID")
+
+
+def plan_event(state: dict, event: dict) -> dict:
+    """纯函数：规划一次提交，旧规则替代和新规则生效位于同一状态中。"""
+    validate_state(state)
+    validate_event(event)
+    if "assessment" in event:
+        validate_application_links(state, event)
+    require_id(event.get("event_id"), "event_id")
+    if event["event_id"] in state["applied_events"]:
+        return deepcopy(state)
+    if event["scope"] == "project" and event["project_id"] not in state["projects"]:
+        raise ValueError("Register the project before applying this event")
+    result = deepcopy(state)
+    operation = event.get("operation", "upsert")
+    if operation == "withdraw" or event.get("supersedes"):
+        target = event.get("target") if operation == "withdraw" else event["supersedes"]
+        old = next((rule for rule in result["rules"] if rule["id"] == target), None)
+        if not old or old["status"] not in {"active", "candidate"}:
+            raise ValueError("Target rule is missing or no longer usable")
+        if (old["scope"], old.get("project_id")) != (
+            event["scope"],
+            event.get("project_id"),
+        ):
+            raise ValueError("Scope change requires a separate explicit decision")
+        old["status"] = "withdrawn" if operation == "withdraw" else "superseded"
+        old["closed_by_event"] = event["event_id"]
+        if operation != "withdraw":
+            old["superseded_by"] = event["event_id"]
+    if operation != "withdraw" and event["kind"] in RULE_KINDS:
+        result["rules"].append(
+            {
+                **deepcopy(event),
+                "id": event["event_id"],
+                "status": event.get("status", "candidate"),
+            }
+        )
+    result["applied_events"].append(event["event_id"])
+    result["revision"] += 1
+    validate_state(result)
+    return result
+
+
+def terms(text: str) -> set[str]:
+    """保留英文词及中文双字片段；只做透明词匹配，不宣称语义检索。"""
+    words = set(re.findall(r"[a-z0-9_-]+", text.lower()))
+    for segment in re.findall(r"[\u3400-\u9fff]+", text):
+        if len(segment) == 1:
+            words.add(segment)
+        words.update(segment[index : index + 2] for index in range(len(segment) - 1))
+    return words
+
+
+def search_state(state: dict, query: str, project_id: str | None, limit: int) -> list:
+    query_terms = terms(query)
+    results = []
+    for rule in state["rules"]:
+        if rule["status"] != "active":
+            continue
+        if rule["scope"] == "project" and rule["project_id"] != project_id:
+            continue
+        searchable = " ".join(
+            [
+                rule["statement"],
+                rule["reason"],
+                *rule["conditions"],
+                *rule["exclusions"],
+            ]
+        )
+        score = len(query_terms & terms(searchable))
+        if query_terms and score == 0:
+            continue
+        results.append({"score": score, "rule": deepcopy(rule)})
+    return sorted(results, key=lambda item: (-item["score"], item["rule"]["id"]))[
+        :limit
+    ]
+
+
+def validate_assessment(event: dict) -> None:
+    """新结果契约只约束带 assessment 的 application，兼容既有历史事件。"""
+    assessment = event["assessment"]
+    if event["kind"] != "application" or not isinstance(assessment, dict):
+        raise ValueError("assessment requires an application object")
+    result = assessment.get("result")
+    if result not in {"verified", "corrected", "unknown"}:
+        raise ValueError("assessment.result must be verified, corrected or unknown")
+    stage = assessment.get("failure_stage")
+    if stage not in FAILURE_STAGES:
+        raise ValueError("Unknown failure_stage")
+    if result != "corrected" and stage != "none":
+        raise ValueError("Only corrected results carry a failure stage")
+    if result == "corrected" and stage == "none":
+        raise ValueError("Correction requires a stage; use unknown if unconfirmed")
+    for field in (
+        "retrieved_rule_ids",
+        "used_rule_ids",
+        "feedback_event_ids",
+        "evidence",
+        "affected_rule_ids",
+    ):
+        values = (
+            assessment.get(field, [])
+            if field == "affected_rule_ids"
+            else assessment.get(field)
+        )
+        if not isinstance(values, list):
+            raise ValueError(f"assessment.{field} must be a unique list")
+        for value in values:
+            require_text(value, field)
+            if field != "evidence":
+                require_id(value, field)
+        if len(values) != len(set(values)):
+            raise ValueError(f"assessment.{field} must be a unique list")
+    if result == "verified" and not assessment["evidence"]:
+        raise ValueError("Verified results require evidence references")
+    if result == "corrected" and not assessment["feedback_event_ids"]:
+        raise ValueError("Corrected results require saved feedback event IDs")
+    for field in ("context_chars", "rework_minutes"):
+        value = assessment.get(field)
+        if value is not None and (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not 0 <= value < float("inf")
+        ):
+            raise ValueError(f"assessment.{field} must be a finite non-negative number")
+    if assessment.get("context_chars") is not None and not isinstance(
+        assessment["context_chars"], int
+    ):
+        raise ValueError("context_chars must be an integer")
+
+
+def validate_application_links(state: dict, event: dict) -> None:
+    """提交时检查引用存在及项目边界；引用不等于证据内容已经通过审查。"""
+    assessment = event["assessment"]
+    rules = {rule["id"]: rule for rule in state["rules"]}
+    for rule_id in set(
+        assessment["retrieved_rule_ids"]
+        + assessment["used_rule_ids"]
+        + assessment.get("affected_rule_ids", [])
+    ):
+        rule = rules.get(rule_id)
+        if rule is None or (
+            rule["scope"] == "project"
+            and rule.get("project_id") != event.get("project_id")
+        ):
+            raise ValueError(
+                "Application rule is missing or belongs to another project"
+            )
+    if not set(assessment["feedback_event_ids"]).issubset(state["applied_events"]):
+        raise ValueError("Save correction feedback before recording its outcome")
+
+
+def validate_feedback_sources(root: Path, event: dict) -> None:
+    """缺陷不在规则表中，故在 I/O 边界另查纠正事件的项目归属。"""
+    for event_id in event.get("assessment", {}).get("feedback_event_ids", []):
+        feedback = read_json(safe_path(root, root / "data/inbox" / f"{event_id}.json"))
+        if feedback.get("event_id") != event_id or (
+            feedback["scope"],
+            feedback.get("project_id"),
+        ) != (event["scope"], event.get("project_id")):
+            raise ValueError("Correction feedback belongs to another scope/project")
+
+
+def read_events(root: Path, state: dict) -> list[dict]:
+    """只读取已提交历史，不把中断待提交事件计入效果或排序依据。"""
+    events = []
+    for event_id in state["applied_events"]:
+        event = read_json(safe_path(root, root / "data/inbox" / f"{event_id}.json"))
+        validate_event(event)
+        if event.get("event_id") != event_id:
+            raise ValueError("Event filename and ID disagree")
+        events.append(event)
+    return events
+
+
+def collection_focus(events: list[dict], project_id: str | None) -> dict:
+    """从已记录的纠正环节提取检查重点，不生成偏好或猜测未确认的根因。"""
+    stages = {}
+    corrected_rules = {}
+    # 同一任务结果可追加更新；同一组纠正也可补充已查明的失败环节。
+    # 已修复不抹去曾经失效的检查重点，但同一反馈不反复累计。
+    latest = {
+        event["source"]["reference"]: event
+        for event in events
+        if event.get("project_id") == project_id and "assessment" in event
+    }
+    corrections = {
+        (
+            event["source"]["reference"],
+            tuple(sorted(event["assessment"]["feedback_event_ids"])),
+        ): event
+        for event in events
+        if event.get("project_id") == project_id
+        and event.get("assessment", {}).get("result") == "corrected"
+    }
+    for event in corrections.values():
+        assessment = event["assessment"]
+        stage = assessment["failure_stage"]
+        stages[stage] = stages.get(stage, 0) + 1
+        # 采用过不等于导致这次纠正；只调整已明确关联的判断。
+        for rule_id in assessment.get("affected_rule_ids", []):
+            corrected_rules[rule_id] = corrected_rules.get(rule_id, 0) + 1
+    return {
+        "measured_applications": len(latest),
+        "failure_stages": stages,
+        "corrected_rules": corrected_rules,
+    }
+
+
+def resolve_project(
+    state: dict, project_id: str | None, workspace: str | None
+) -> str | None:
+    """只按明确映射识别工作区；重叠映射歧义或显式项目冲突时拒绝猜测。"""
+    if project_id and project_id not in state["projects"]:
+        raise ValueError("Unknown project; confirm identity before consulting")
+    if not workspace:
+        return project_id
+    current = os.path.normcase(os.path.abspath(workspace))
+    matches = set()
+    for candidate_id, project in state["projects"].items():
+        for registered in project["workspaces"]:
+            registered = os.path.normcase(os.path.abspath(registered))
+            try:
+                if os.path.commonpath([current, registered]) == registered:
+                    matches.add(candidate_id)
+            except ValueError:
+                continue
+    if len(matches) > 1 or (project_id and matches and project_id not in matches):
+        raise ValueError("Ambiguous workspace/project mapping; confirm identity")
+    return project_id or next(iter(matches), None)
+
+
+def consultation_scope(state: dict, args: argparse.Namespace) -> dict:
+    """检索入口回执；不从 query 或进程 cwd 推断项目，不改变旧全局查询。"""
+    project_id = resolve_project(state, args.project, args.workspace)
+    if args.require_project and project_id is None:
+        raise ValueError(
+            "Project scope required: pass --workspace with a registered mapping "
+            "or a verified --project; query text does not select a project. "
+            f"Workspace: {args.workspace or '(not supplied)'}. "
+            "Confirm the project in data/index.md or register its verified workspace."
+        )
+    return {
+        "project_id": project_id,
+        "scope_check": {
+            "status": "project_selected" if project_id else "global_only",
+            "notice": (
+                "核对 project_id 与当前项目一致，再检查条件、例外及当前实现。"
+                if project_id
+                else "仅查 global；项目任务须用 --workspace 或已核实的 --project "
+                "重查并核对 project_id。真正全局查询可直接使用本结果。"
+            ),
+        },
+    }
+
+
+def rule_card(rule: dict) -> dict:
+    """摘要保留完整判断、条件和例外；原因及原话通过 show 按需展开。"""
+    return {
+        "id": rule["id"],
+        "scope": rule.get("project_id") or "global",
+        "statement": rule["statement"],
+        "conditions": rule["conditions"],
+        "exclusions": rule["exclusions"],
+    }
+
+
+def build_brief(
+    state: dict,
+    events: list[dict],
+    query: str,
+    project_id: str | None,
+    limit: int = 5,
+    budget: int = 6000,
+) -> dict:
+    """纯函数生成有字符预算的任务摘要；不截断规则，也不隐藏预算溢出。
+
+    通用要求独立于关键词。正文和条件优先排序，纠正次数仅打破同分，不能
+    将不相关要求或历史候选提升为当前判断。字符数不是模型 token 计费量。
+    """
+    if project_id and project_id not in state["projects"]:
+        raise ValueError("Unknown project")
+    if limit < 1 or budget < 1:
+        raise ValueError("limit and budget must be positive")
+    focus = collection_focus(events, project_id)
+    globals_ = [
+        r for r in state["rules"] if r["scope"] == "global" and r["status"] == "active"
+    ]
+    matches = search_state(state, query, project_id, len(state["rules"]))
+    matches = [m for m in matches if m["rule"]["scope"] == "project"]
+    query_terms = terms(query)
+
+    def project_match_order(match: dict) -> tuple[int, int, int, str]:
+        rule = match["rule"]
+        # 原因和例外能帮助召回，但正文与适用条件更适合判断本次工作相关性。
+        applicability = " ".join([rule["statement"], *rule["conditions"]])
+        return (
+            -len(query_terms & terms(applicability)),
+            -match["score"],
+            -min(focus["corrected_rules"].get(rule["id"], 0), 2),
+            rule["id"],
+        )
+
+    matches.sort(key=project_match_order)
+    result = {
+        "revision": state["revision"],
+        "project_id": project_id,
+        "rules": [rule_card(r) for r in globals_],
+        "collection_focus": {
+            "measured_applications": focus["measured_applications"],
+            "failure_stages": focus["failure_stages"],
+        },
+        "deferred_count": len(matches),
+        "needs_expansion": bool(matches),
+        "budget_chars": budget,
+        "budget_exceeded": False,
+    }
+
+    def encoded_size(value: dict) -> int:
+        return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
+
+    selected = 0
+    for match in matches:
+        if selected >= limit:
+            break
+        candidate = deepcopy(result)
+        candidate["rules"].append(rule_card(match["rule"]))
+        candidate["deferred_count"] -= 1
+        candidate["needs_expansion"] = candidate["deferred_count"] > 0
+        if encoded_size(candidate) > budget:
+            # 保持相关性顺序；不能用更短但不相关的条目挤掉高优先级要求。
+            break
+        result = candidate
+        selected += 1
+    if result["needs_expansion"]:
+        result["expansion_hint"] = (
+            "缩小到具体业务动作、字段或模块后重查。仍需展开时提高 --limit 或 --budget，"
+            "保留当前项目范围。"
+        )
+    result["budget_exceeded"] = encoded_size(result) > budget
+    return result
+
+
+def assess_feedback(
+    state: dict, events: list[dict], event: dict, limit: int = 5
+) -> dict:
+    """提供同范围词匹配查重线索；不会自动跳过反馈、合并原话或改变状态。"""
+    validate_event(event)
+    project_id = event.get("project_id")
+    if project_id and project_id not in state["projects"]:
+        raise ValueError("Unknown project")
+    needle = terms(event["statement"])
+    candidates = []
+    for rule in state["rules"]:
+        if rule["status"] != "active" or (rule["scope"], rule.get("project_id")) != (
+            event["scope"],
+            project_id,
+        ):
+            continue
+        haystack = terms(rule["statement"])
+        overlap = len(needle & haystack)
+        similarity = overlap / max(1, len(needle | haystack))
+        coverage = overlap / max(1, len(needle))
+        # 用户短句常省略既有判断的页面限定；补充短句覆盖率，仍仅作为查重线索。
+        if similarity >= 0.25 or (overlap >= 2 and coverage >= 0.25):
+            candidates.append(
+                {
+                    "similarity": round(similarity, 3),
+                    "query_coverage": round(coverage, 3),
+                    **rule_card(rule),
+                }
+            )
+    candidates.sort(key=lambda item: (-item["similarity"], item["id"]))
+    return {
+        "revision": state["revision"],
+        "candidates": candidates[:limit],
+        "collection_focus": collection_focus(events, project_id),
+        "next_action": "review_existing" if candidates else "record_new_evidence",
+        "must_preserve_feedback": True,
+    }
+
+
+def show_items(
+    state: dict, events: list[dict], ids: list[str], project_id: str | None
+) -> dict:
+    """按 ID 展开来源；历史规则返回当前状态，避免误将旧原文视为有效判断。"""
+    if project_id and project_id not in state["projects"]:
+        raise ValueError("Unknown project")
+    items = {event["event_id"]: event for event in events}
+    items.update({rule["id"]: rule for rule in state["rules"]})
+    selected = []
+    for item_id in ids:
+        require_id(item_id, "item ID")
+        item = items.get(item_id)
+        if item is None or (
+            item["scope"] == "project" and item.get("project_id") != project_id
+        ):
+            raise ValueError("Item missing or outside the selected project")
+        selected.append(deepcopy(item))
+    return {"revision": state["revision"], "items": selected}
+
+
+def safe_path(root: Path, path: Path) -> Path:
+    """限制内部访问于技能根目录，并拒绝符号链接/Windows 重解析路径。"""
+    relative = path.absolute().relative_to(root)
+    current = root
+    for part in relative.parts:
+        current = current / part
+        if current.exists() or current.is_symlink():
+            attributes = current.lstat()
+            if current.is_symlink() or (
+                getattr(attributes, "st_file_attributes", 0)
+                & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+            ):
+                raise ValueError(f"Linked path is not allowed: {current}")
+    path.resolve().relative_to(root)
+    return path
+
+
+@contextmanager
+def write_lock(root: Path):
+    """快速失败的本机写锁；崩溃锁不自动删除，以免误破坏活动写入。"""
+    data = safe_path(root, root / "data")
+    data.mkdir(exist_ok=True)
+    lock = safe_path(root, data / ".write.lock")
+    try:
+        descriptor = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError as error:
+        raise ValueError(
+            "Data is locked; check the writer before removing a stale lock"
+        ) from error
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            stream.write(f"pid={os.getpid()}\ntime={timestamp()}\n")
+        yield
+    finally:
+        lock.unlink()
+
+
+def atomic_write(path: Path, content: bytes) -> None:
+    descriptor, temporary = tempfile.mkstemp(prefix=".intent-", dir=path.parent)
+    try:
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def publish_new(path: Path, content: bytes) -> None:
+    """完整写入后独占发布；中断时最多遗留隐藏临时文件，不暴露半份事件。"""
+    descriptor, temporary = tempfile.mkstemp(prefix=".intent-", dir=path.parent)
+    try:
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.link(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def load_state(root: Path) -> dict:
+    state = read_json(safe_path(root, root / "data/state.json"))
+    validate_state(state)
+    return state
+
+
+def authorize(root: Path) -> None:
+    authorization = read_json(safe_path(root, root / "data/authorization.json"))
+    if authorization.get("enabled") is not True:
+        raise ValueError("Learning disabled; obtain this user's explicit authorization")
+    require_text(authorization.get("source"), "authorization.source")
+    require_text(authorization.get("quote"), "authorization.quote")
+
+
+def render_index(state: dict) -> str:
+    lines = [
+        "# 个人判断索引",
+        "",
+        f"资料版本 revision: {state['revision']}",
+        "",
+        "由 CLI 生成；state.json 为权威状态。仅显示有效判断的标题，使用前读取条件、例外与来源。",
+        "候选和历史不进入默认建议；项目不明时仅使用适用的 global 判断。",
+        "",
+    ]
+    for rule in state["rules"]:
+        if rule["status"] == "active":
+            scope = rule.get("project_id") or "global"
+            statement = rule["statement"].replace("\n", " ")
+            lines.append(f"- {rule['id']} [{scope}] {statement}")
+    lines.extend(["", "## 项目", ""])
+    for project_id, project in state["projects"].items():
+        lines.append(f"- {project_id}: {project['name']}")
+    return "\n".join(lines) + "\n"
+
+
+def save_index(root: Path, state: dict) -> None:
+    atomic_write(
+        safe_path(root, root / "data/index.md"), render_index(state).encode("utf-8")
+    )
+
+
+def commit_state(root: Path, state: dict) -> None:
+    atomic_write(safe_path(root, root / "data/state.json"), json_bytes(state))
+    try:
+        save_index(root, state)
+    except OSError as error:
+        print(
+            f"State committed; rebuild index with index command: {error}",
+            file=sys.stderr,
+        )
+
+
+def initialize(root: Path) -> dict:
+    with write_lock(root):
+        path = safe_path(root, root / "data/state.json")
+        if not path.exists():
+            atomic_write(path, json_bytes(empty_state()))
+        state = load_state(root)
+        authorization = safe_path(root, root / "data/authorization.json")
+        if not authorization.exists():
+            atomic_write(
+                authorization, json_bytes({"enabled": False, "source": "", "quote": ""})
+            )
+        safe_path(root, root / "data/inbox").mkdir(exist_ok=True)
+        save_index(root, state)
+        return state
+
+
+def record(root: Path, event: dict) -> dict:
+    validate_event(event)
+    saved = {
+        **deepcopy(event),
+        "event_id": f"e-{uuid.uuid4()}",
+        "recorded_at": timestamp(),
+    }
+    with write_lock(root):
+        authorize(root)
+        load_state(root)
+        inbox = safe_path(root, root / "data/inbox")
+        inbox.mkdir(exist_ok=True)
+        path = safe_path(root, inbox / f"{saved['event_id']}.json")
+        publish_new(path, json_bytes(saved))
+    return saved
+
+
+def apply(root: Path, event_id: str, expected_revision: int) -> dict:
+    require_id(event_id, "event ID")
+    with write_lock(root):
+        authorize(root)
+        state = load_state(root)
+        if event_id in state["applied_events"]:
+            return {"revision": state["revision"], "already_applied": True}
+        if state["revision"] != expected_revision:
+            raise ValueError("Revision conflict; reload and reconsider before applying")
+        event = read_json(safe_path(root, root / "data/inbox" / f"{event_id}.json"))
+        if event.get("event_id") != event_id:
+            raise ValueError("Event filename and ID disagree")
+        validate_feedback_sources(root, event)
+        planned = plan_event(state, event)
+        commit_state(root, planned)
+        return {"revision": planned["revision"], "already_applied": False}
+
+
+def register_project(root: Path, args: argparse.Namespace) -> dict:
+    require_id(args.id, "project ID")
+    require_text(args.name, "project name")
+    require_text(args.intent, "project intent")
+    with write_lock(root):
+        authorize(root)
+        state = load_state(root)
+        if state["revision"] != args.expected_revision:
+            raise ValueError("Revision conflict; reload before updating project")
+        state["projects"][args.id] = {
+            "name": args.name,
+            "intent": args.intent,
+            "workspaces": args.workspace,
+            "updated_at": timestamp(),
+        }
+        state["revision"] += 1
+        commit_state(root, state)
+        return {"revision": state["revision"], "project_id": args.id}
+
+
+def event_content(event: dict) -> dict:
+    """去掉工具生成字段，按完整反馈内容识别同一请求的重试。"""
+    return {
+        key: value
+        for key, value in event.items()
+        if key not in {"event_id", "recorded_at"}
+    }
+
+
+def learn(root: Path, event: dict, expected_revision: int) -> dict:
+    """持锁保存并应用反馈；状态提交失败时保留事件供同内容重试恢复。
+
+    先规划合法状态再发布事件，避免非法范围留下新文件。事件和状态是两次
+    文件提交，不能承诺跨文件事务；中断后相同内容会复用原事件而非重复创建。
+    原话真实性、语义查重及适用范围仍由执行者负责。
+    """
+    validate_event(event)
+    with write_lock(root):
+        authorize(root)
+        state = load_state(root)
+        inbox = safe_path(root, root / "data/inbox")
+        saved = None
+        for path in sorted(inbox.glob("*.json")):
+            existing = read_json(safe_path(root, path))
+            validate_event(existing)
+            if path.stem != existing.get("event_id"):
+                raise ValueError("Event filename and ID disagree")
+            if event_content(existing) == event_content(event):
+                saved = existing
+                break
+        if saved and saved["event_id"] in state["applied_events"]:
+            return {
+                "event_id": saved["event_id"],
+                "revision": state["revision"],
+                "already_applied": True,
+            }
+        if state["revision"] != expected_revision:
+            raise ValueError("Revision conflict; reload and reconsider before learning")
+        is_new = saved is None
+        if is_new:
+            saved = {
+                **event_content(deepcopy(event)),
+                "event_id": f"e-{uuid.uuid4()}",
+                "recorded_at": timestamp(),
+            }
+        validate_feedback_sources(root, saved)
+        planned = plan_event(state, saved)
+        if is_new:
+            inbox.mkdir(exist_ok=True)
+            path = safe_path(root, inbox / f"{saved['event_id']}.json")
+            publish_new(path, json_bytes(saved))
+        commit_state(root, planned)
+        return {
+            "event_id": saved["event_id"],
+            "revision": planned["revision"],
+            "already_applied": False,
+        }
+
+
+def review(root: Path, reference: str, required_events: list[str]) -> dict:
+    """只读核验本任务指定反馈确已提交；不证明整段对话已完整分类。"""
+    require_text(reference, "reference")
+    for event_id in required_events:
+        require_id(event_id, "required event ID")
+    state = load_state(root)
+    receipts = []
+    for path in sorted(safe_path(root, root / "data/inbox").glob("*.json")):
+        event = read_json(safe_path(root, path))
+        validate_event(event)
+        if path.stem != event.get("event_id"):
+            raise ValueError("Event filename and ID disagree")
+        if reference in event["source"]["reference"]:
+            receipts.append(
+                {
+                    "event_id": event["event_id"],
+                    "kind": event["kind"],
+                    "scope": event["scope"],
+                    "project_id": event.get("project_id"),
+                    "status": event.get("status", "candidate"),
+                    "applied": event["event_id"] in state["applied_events"],
+                }
+            )
+    committed = {item["event_id"] for item in receipts if item["applied"]}
+    missing = sorted(set(required_events) - committed)
+    return {
+        "ok": bool(committed) and not missing,
+        "reference": reference,
+        "revision": state["revision"],
+        "receipts": receipts,
+        "missing_or_unapplied": missing,
+    }
+
+
+def export_files(root: Path, mode: str) -> dict[str, bytes]:
+    """从固定公开白名单构造包；私人包额外带本用户资料，排除锁与临时文件。"""
+    paths = [root / name for name in sorted(PUBLIC_FILES)]
+    for directory, suffix in PUBLIC_DIRS.items():
+        folder = safe_path(root, root / directory)
+        paths.extend(sorted(folder.glob(f"*{suffix}")))
+    if mode == "private":
+        folder = safe_path(root, root / "data")
+        for path in sorted(folder.rglob("*")):
+            safe_path(root, path)
+            if path.is_file() and not path.name.startswith("."):
+                paths.append(path)
+    result = {}
+    for path in paths:
+        safe_path(root, path)
+        result[f"personal-intent/{path.relative_to(root).as_posix()}"] = (
+            path.read_bytes()
+        )
+    return result
+
+
+def export_bundle(root: Path, mode: str, output: Path) -> dict:
+    output = safe_path(root, output if output.is_absolute() else root / output)
+    relative = output.relative_to(root)
+    if not relative.parts or relative.parts[0] != "exports":
+        raise ValueError("Write exports beneath this skill's exports/ directory")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with write_lock(root):
+        state = load_state(root)
+        files = export_files(root, mode)
+        manifest = {
+            "mode": mode,
+            "version": read_json(root / "version.json"),
+            "data_revision": state["revision"] if mode == "private" else None,
+            "files": {
+                name: hashlib.sha256(data).hexdigest() for name, data in files.items()
+            },
+        }
+        descriptor, temporary = tempfile.mkstemp(prefix=".export-", dir=output.parent)
+        os.close(descriptor)
+        try:
+            with zipfile.ZipFile(temporary, "w", zipfile.ZIP_DEFLATED) as archive:
+                for name, data in files.items():
+                    archive.writestr(name, data)
+                archive.writestr("personal-intent/manifest.json", json_bytes(manifest))
+            # 硬链接独占发布完整文件：已有包拒绝覆盖，失败不会留下半成品。
+            os.link(temporary, output)
+        finally:
+            os.unlink(temporary)
+    return {"output": str(output), "mode": mode, "files": len(files)}
+
+
+def check(root: Path) -> dict:
+    state = load_state(root)
+    catalog = read_capabilities(root, state)
+    events = {}
+    for path in safe_path(root, root / "data/inbox").glob("*.json"):
+        safe_path(root, path)
+        event = read_json(path)
+        validate_event(event)
+        if path.stem != event.get("event_id"):
+            raise ValueError("Event filename and ID disagree")
+        events[event["event_id"]] = event
+    if not set(state["applied_events"]).issubset(events):
+        raise ValueError("Applied event history is missing")
+    if not {rule["id"] for rule in state["rules"]}.issubset(events):
+        raise ValueError("Rule source event is missing")
+    # 按应用顺序重放事件，核对规则内容及生效/退出状态，防止只核验 ID 漏掉漂移。
+    replayed = {**empty_state(), "projects": deepcopy(state["projects"])}
+    for event_id in state["applied_events"]:
+        validate_feedback_sources(root, events[event_id])
+        replayed = plan_event(replayed, events[event_id])
+    if replayed["rules"] != state["rules"]:
+        raise ValueError("Rules disagree with applied source history")
+    if state["revision"] < replayed["revision"]:
+        raise ValueError("Revision predates applied source history")
+    index = safe_path(root, root / "data/index.md").read_text(encoding="utf-8")
+    if index != render_index(state):
+        raise ValueError("Index stale; run index to rebuild")
+    return {
+        "ok": True,
+        "revision": state["revision"],
+        "rules": len(state["rules"]),
+        "pending_events": len(set(events) - set(state["applied_events"])),
+        "asset_revision": catalog["revision"],
+        "assets": len(catalog["assets"]),
+        "asset_uses": len(catalog["uses"]),
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--root", type=Path, default=Path(__file__).resolve().parents[1]
+    )
+    commands = parser.add_subparsers(dest="command", required=True)
+    assets = commands.add_parser("assets")
+    assets.add_argument("--query", default="")
+    assets.add_argument("--project")
+    assets.add_argument("--workspace")
+    assets.add_argument(
+        "--require-project",
+        action="store_true",
+        help="项目任务入口：没有已识别项目时失败；不猜测 query 或 cwd",
+    )
+    assets.add_argument("--limit", type=int, default=3)
+    assets.add_argument("--budget", type=int, default=3000)
+    assets.add_argument("--include-candidates", action="store_true")
+    asset_show = commands.add_parser("asset-show")
+    asset_show.add_argument("--id", required=True)
+    asset_show.add_argument("--project")
+    for command in ("asset-save", "asset-use"):
+        asset_writer = commands.add_parser(command)
+        asset_writer.add_argument("--input", type=Path, required=True)
+        asset_writer.add_argument("--expected-revision", type=int, required=True)
+    for command in ("init", "check", "index"):
+        commands.add_parser(command)
+    search = commands.add_parser("search")
+    search.add_argument("--query", default="")
+    search.add_argument("--project")
+    search.add_argument("--limit", type=int, choices=range(1, 21), default=6)
+    brief = commands.add_parser("brief")
+    brief.add_argument("--query", default="")
+    brief.add_argument("--project")
+    brief.add_argument("--workspace")
+    brief.add_argument(
+        "--require-project",
+        action="store_true",
+        help="项目任务入口：没有已识别项目时失败；不猜测 query 或 cwd",
+    )
+    brief.add_argument("--limit", type=int, choices=range(1, 21), default=5)
+    brief.add_argument(
+        "--budget", type=int, default=6000, help="紧凑 JSON 字符预算，非 token"
+    )
+    show = commands.add_parser("show")
+    show.add_argument("--id", action="append", required=True)
+    show.add_argument("--project")
+    assessor = commands.add_parser("assess")
+    assessor.add_argument("--input", type=Path, required=True)
+    assessor.add_argument("--limit", type=int, choices=range(1, 21), default=5)
+    outcome = commands.add_parser("outcome")
+    outcome.add_argument("--input", type=Path, required=True)
+    outcome.add_argument("--expected-revision", required=True, type=int)
+    recorder = commands.add_parser("record")
+    recorder.add_argument("--input", type=Path, required=True)
+    applier = commands.add_parser("apply")
+    applier.add_argument("--event", required=True)
+    applier.add_argument("--expected-revision", required=True, type=int)
+    learner = commands.add_parser("learn")
+    learner.add_argument("--input", type=Path, required=True)
+    learner.add_argument("--expected-revision", required=True, type=int)
+    reviewer = commands.add_parser("review")
+    reviewer.add_argument("--reference", required=True)
+    reviewer.add_argument("--event", action="append", default=[])
+    project = commands.add_parser("project")
+    project.add_argument("--id", required=True)
+    project.add_argument("--name", required=True)
+    project.add_argument("--intent", required=True)
+    project.add_argument("--workspace", action="append", default=[])
+    project.add_argument("--expected-revision", required=True, type=int)
+    exporter = commands.add_parser("export")
+    exporter.add_argument("--mode", choices=("public", "private"), default="public")
+    exporter.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    root = args.root.resolve(strict=True)
+    try:
+        if args.command == "init":
+            result = {"revision": initialize(root)["revision"]}
+        elif args.command in {"asset-save", "asset-use"}:
+            result = save_capability_input(
+                root,
+                read_json(args.input),
+                args.expected_revision,
+                usage=args.command == "asset-use",
+            )
+        elif args.command in {"assets", "asset-show"}:
+            state = load_state(root)
+            catalog = read_capabilities(root, state)
+            if args.command == "assets":
+                scope = consultation_scope(state, args)
+                project_id = scope["project_id"]
+                result = capability_tools().select_assets(
+                    catalog,
+                    args.query,
+                    project_id,
+                    args.limit,
+                    args.budget,
+                    args.include_candidates,
+                )
+                result.update(scope)
+            else:
+                project_id = resolve_project(state, args.project, None)
+                matches = [
+                    asset
+                    for asset in catalog["assets"]
+                    if asset["id"] == args.id
+                    and (
+                        asset["scope"] == "global"
+                        or asset.get("project_id") == project_id
+                    )
+                ]
+                if not matches:
+                    raise ValueError("Unknown asset in current scope")
+                result = {"revision": catalog["revision"], "asset": matches[0]}
+        elif args.command == "record":
+            result = record(root, read_json(args.input))
+        elif args.command == "apply":
+            result = apply(root, args.event, args.expected_revision)
+        elif args.command == "learn":
+            result = learn(root, read_json(args.input), args.expected_revision)
+        elif args.command == "outcome":
+            event = read_json(args.input)
+            if event.get("kind") != "application" or "assessment" not in event:
+                raise ValueError("outcome requires application with assessment")
+            result = learn(root, event, args.expected_revision)
+        elif args.command in {"brief", "show", "assess"}:
+            state = load_state(root)
+            events = read_events(root, state)
+            if args.command == "brief":
+                scope = consultation_scope(state, args)
+                project_id = scope["project_id"]
+                result = build_brief(
+                    state, events, args.query, project_id, args.limit, args.budget
+                )
+                result = attach_capabilities(root, state, result, args.query)
+                result.update(scope)
+            elif args.command == "show":
+                result = show_items(state, events, args.id, args.project)
+            else:
+                result = assess_feedback(
+                    state, events, read_json(args.input), args.limit
+                )
+        elif args.command == "review":
+            result = review(root, args.reference, args.event)
+        elif args.command == "project":
+            result = register_project(root, args)
+        elif args.command == "search":
+            state = load_state(root)
+            if args.project and args.project not in state["projects"]:
+                raise ValueError("Unknown project; confirm identity before consulting")
+            result = {
+                "revision": state["revision"],
+                "project": state["projects"].get(args.project),
+                "matches": search_state(state, args.query, args.project, args.limit),
+            }
+        elif args.command == "index":
+            with write_lock(root):
+                state = load_state(root)
+                save_index(root, state)
+                result = {"revision": state["revision"]}
+        elif args.command == "export":
+            result = export_bundle(root, args.mode, args.output)
+        else:
+            result = check(root)
+        if args.command == "brief":
+            print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
+        else:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        if args.command == "review" and not result["ok"]:
+            return 1
+        return 0
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        print(json.dumps({"error": str(error)}, ensure_ascii=False), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

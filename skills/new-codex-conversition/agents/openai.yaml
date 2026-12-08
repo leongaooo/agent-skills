@@ -1,0 +1,6 @@
+interface:
+  display_name: "新建 Codex 会话"
+  short_description: "优先在同项目创建新会话并携带当前任务摘要，没有项目时使用本地计算机级别会话"
+  default_prompt: "使用 $new-codex-conversition 创建一个新的 Codex 会话。默认携带当前任务的总结、验证结果和待办事项继续处理。优先使用当前项目，没有项目时使用当前计算机级别的 projectless 会话。"
+policy:
+  allow_implicit_invocation: true

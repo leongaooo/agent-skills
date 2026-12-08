@@ -1,0 +1,23 @@
+{
+  "skill_path": "<实际技能安装目录>",
+  "task_reference": "synthetic-task",
+  "turn_reference": "synthetic-task-turn-2",
+  "project_id": "example-product",
+  "goal": "示例：修复完成零件后的金额展示",
+  "constraints": [
+    "示例：只整理反馈，不修改产品代码"
+  ],
+  "authorization_reference": "data/authorization.json",
+  "feedback": [
+    {
+      "feedback_id": "turn-2-f1",
+      "quote": "示例：有价格时就实时核算，不等任务完成。",
+      "source_reference": "synthetic-task-turn-2-user-message",
+      "context": "示例：用户从计算时机查询转为纠正业务行为",
+      "confirmed": true,
+      "existing_rule_ids": []
+    }
+  ],
+  "context_budget_chars": 6000,
+  "lookup_query": "示例：当前页面 操作 目标"
+}

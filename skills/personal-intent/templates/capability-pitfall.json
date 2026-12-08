@@ -1,0 +1,34 @@
+{
+  "id": "example-pitfall",
+  "kind": "pitfall",
+  "scope": "project",
+  "project_id": "example-product",
+  "status": "candidate",
+  "statement": "合成示例：复用日期显示模块",
+  "conditions": [
+    "当前日期接口与调用约定已核对"
+  ],
+  "exclusions": [
+    "接口、依赖或空值约定变化时停止采用并重新核验"
+  ],
+  "keywords": [
+    "日期",
+    "date_api"
+  ],
+  "source": {
+    "reference": "synthetic-example",
+    "quote": "合成示例，不代表真实经验"
+  },
+  "evidence": [],
+  "authoritative_ref": "synthetic-project/tools/date_api.py",
+  "details": {
+    "triggers": [
+      "同名兼容列表与正式共享入口并存"
+    ],
+    "prechecks": [
+      "从调用入口追踪到实际渲染模块",
+      "核对字段与日期接口"
+    ],
+    "recovery": "只在实际责任层修复，并验证真实调用结果；不据文件名扩大修改。"
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "id": "example-task-use",
+  "scope": "project",
+  "project_id": "example-product",
+  "source": {
+    "reference": "synthetic-task",
+    "quote": "示例：已经采用，尚未验证"
+  },
+  "retrieved_asset_ids": [
+    "example-module"
+  ],
+  "used_asset_ids": [
+    "example-module"
+  ],
+  "result": "unknown",
+  "evidence": []
+}

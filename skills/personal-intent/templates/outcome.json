@@ -1,0 +1,30 @@
+{
+  "kind": "application",
+  "scope": "project",
+  "project_id": "example-product",
+  "status": "candidate",
+  "statement": "示例：复用审批进度判断，并核对列表显示与详情一致",
+  "reason": "示例：记录实际采用、检查和后续纠正，未知结果不虚构",
+  "conditions": ["示例：当前任务审批列表"],
+  "exclusions": ["不代表用户已经认可主观效果，不扩展个人偏好"],
+  "source": {
+    "type": "observed",
+    "reference": "synthetic-task-stable-reference",
+    "quote": "示例：已复用进度判断，工程验证尚未完成"
+  },
+  "rule_id": ["e-example-rule"],
+  "decision_effect": "示例：采用既有进度展示方案，并加入一致性检查",
+  "outcome": "unknown",
+  "user_correction": "unknown",
+  "assessment": {
+    "result": "unknown",
+    "failure_stage": "none",
+    "retrieved_rule_ids": ["e-example-rule"],
+    "used_rule_ids": ["e-example-rule"],
+    "affected_rule_ids": [],
+    "feedback_event_ids": [],
+    "evidence": [],
+    "context_chars": null,
+    "rework_minutes": null
+  }
+}

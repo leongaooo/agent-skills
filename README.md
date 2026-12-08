@@ -1,34 +1,25 @@
 # Agent Skills
 
-面向 Codex、OpenCode 等客户端的中文工作流技能。每项可独立安装。
+面向 Codex、OpenCode 等客户端的中文工作流技能集。每项可独立安装。
 
 ## 安装
 
-在项目目录运行以下命令，将 `release-note-generator` 换成所需技能的名称。
-
-```sh
+`powershell
 npx --yes skills@1.10.0 add leongaooo/agent-skills --list
-npx --yes skills@1.10.0 add leongaooo/agent-skills --skill release-note-generator --agent codex opencode -y
-```
+npx --yes skills@1.10.0 add leongaooo/agent-skills --skill frontend-scenario-fixer --agent codex opencode -y
+`
 
-将安装生成的 `skills-lock.json` 提交到项目后，可以在新检出中按锁文件恢复。
+将安装生成的 skills-lock.json 提交到项目后，可以在新检出中运行 
+px --yes skills@1.10.0 install --frozen-lockfile 恢复。
 
-```sh
-npx --yes skills@1.10.0 install --frozen-lockfile
-```
+## 技能
 
-## 技能与示例
+仓库当前包含 14 项独立技能，目录名就是 Skills CLI 的安装名。generateDocJson 的公开安装名为 generate-doc-json。
 
-| 技能 | 用途 | 示例 |
-| --- | --- | --- |
-| [release-note-generator](skills/release-note-generator/SKILL.md) | 把确认过的变更整理为中文发版日志 | 根据这两项变更写一份发版日志。新增审批状态筛选。修复返回列表时丢失筛选条件。 |
-| [jiang-ming-bai](skills/jiang-ming-bai/SKILL.md) | 梳理上下文和需要决定的问题 | 根据上文，把这件事讲明白，列出现在要决定的事项。 |
-| [svg-illustration](skills/svg-illustration/SKILL.md) | 为缺省态、操作引导和设备说明绘制可编辑的 SVG | 画一张手推车沿轨道移动的 SVG 示意图，交付可编辑源码。 |
+## 验证
 
-SVG 投影示例可直接用 Node.js 运行。
+每次提交由 GitHub Actions 检查技能 frontmatter、相对 Markdown 链接、JSON、Python 语法和每项 ZIP 打包。
 
-```sh
-node skills/svg-illustration/examples/projected-cart.mjs > cart.svg
-```
+辅助工具按技能说明使用 Python、Git、Node.js 或目标客户端提供的能力。仓库内容按 MIT License 发布。
 
 [变更记录](CHANGELOG.md) · [MIT 许可证](LICENSE)

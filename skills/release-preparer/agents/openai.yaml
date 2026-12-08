@@ -1,0 +1,4 @@
+interface:
+  display_name: "发布准备"
+  short_description: "从 Git 变更与线上数据库基线整理合并 SQL、手动部署说明和验证证据"
+  default_prompt: "使用 $release-preparer，根据本次前后端 Git 变更和线上数据库备份，准备合并 SQL、部署手册及验证记录。"

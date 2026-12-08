@@ -1,0 +1,30 @@
+{
+  "id": "example-module",
+  "kind": "module",
+  "scope": "project",
+  "project_id": "example-product",
+  "status": "candidate",
+  "statement": "示例：可复用上传规划器",
+  "conditions": [
+    "同一协议版本"
+  ],
+  "exclusions": [
+    "协议变更需重新核验"
+  ],
+  "keywords": [
+    "上传",
+    "规划器"
+  ],
+  "source": {
+    "reference": "synthetic-example",
+    "quote": "合成示例，不代表真实经验"
+  },
+  "evidence": [],
+  "authoritative_ref": "项目内权威工具路径",
+  "details": {
+    "reuse_points": [
+      "复用纯计算规划"
+    ],
+    "interface": "输入文件描述，输出上传计划；调用方负责I/O"
+  }
+}
