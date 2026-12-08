@@ -1,0 +1,5 @@
+interface:
+  display_name: "SVG 插画"
+  short_description: "为界面缺省态、操作引导和设备说明创作可编辑的 SVG 插画"
+policy:
+  allow_implicit_invocation: true

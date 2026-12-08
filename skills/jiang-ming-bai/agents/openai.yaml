@@ -1,0 +1,5 @@
+interface:
+  display_name: "讲明白"
+  short_description: "梳理上文的目标、关键事实、约束与未知，说明当前决策及有依据的下一步建议"
+policy:
+  allow_implicit_invocation: true

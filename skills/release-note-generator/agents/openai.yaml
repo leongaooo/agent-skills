@@ -1,0 +1,4 @@
+interface:
+  display_name: "发版日志生成"
+  short_description: "按明确变更范围整理可直接发布的中文版本说明"
+  default_prompt: "使用 $release-note-generator，根据我明确给出的功能、修复和移除范围生成发版日志；不要补写未提供的版本、日期或影响结论。"
