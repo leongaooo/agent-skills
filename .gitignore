@@ -1,0 +1,5 @@
+__pycache__/
+*.py[cod]
+/skills/personal-intent/data/
+/skills/personal-intent/exports/
+/skills/personal-intent/evals/runs/

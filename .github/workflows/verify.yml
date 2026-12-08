@@ -10,12 +10,39 @@ permissions:
 jobs:
   verify:
     runs-on: ubuntu-latest
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - name: Install validation dependency
-        run: python -m pip install pyyaml
+        run: python -m pip install PyYAML==6.0.4
       - name: Validate files, links, examples, and archives
-        run: python -X utf8 scripts/verify-public.py
+        run: |
+          python -X utf8 scripts/verify-public.py --output "$RUNNER_TEMP/skill-zips"
+          cd "$RUNNER_TEMP/skill-zips"
+          sha256sum --check SHA256SUMS.txt
+      - name: Check installation and frozen lockfile restoration
+        env:
+          DISABLE_TELEMETRY: "1"
+        run: |
+          install_project=$(mktemp -d)
+          restore_project=$(mktemp -d)
+          cd "$install_project"
+          npx --yes skills@1.10.0 add "$GITHUB_WORKSPACE" --skill '*' --agent codex opencode --copy -y
+          diff -r "$GITHUB_WORKSPACE/skills" .agents/skills
+          cp skills-lock.json "$restore_project/"
+          cd "$restore_project"
+          npx --yes skills@1.10.0 install --frozen-lockfile --agent codex opencode
+          cmp skills-lock.json "$install_project/skills-lock.json"
+          diff -r "$GITHUB_WORKSPACE/skills" .agents/skills
+      - name: Run the bundled workflow tests
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python -X utf8 -m unittest discover -s skills/personal-intent/evals
+          python -X utf8 -m unittest discover -s skills/release-preparer/tests
